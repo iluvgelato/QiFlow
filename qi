@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+HOST=${PINEACAM_HOST:?Set PINEACAM_HOST to your verified camera IP or hostname}
+[[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'Invalid host'; exit 1; }
+DEST=root@$HOST
+KEY="$HOME/.ssh/pinea_qi_ed25519"
+REMOTE=/root/pinea-qi-dev-v1
+OPTS=(-o ConnectTimeout=9 -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ForwardAgent=no -o ClearAllForwardings=yes -o ControlMaster=no -o ControlPath=none)
+remote() { ssh "${OPTS[@]}" -o BatchMode=yes -i "$KEY" "$DEST" "$@"; }
+setup() {
+  uname -sm
+  pwd
+  if command -v sw_vers >/dev/null; then sw_vers; fi
+  for tool in ssh ssh-keygen tar; do command -v "$tool"; done
+  mkdir -p "$HOME/.ssh"
+  if ! ssh-keygen -F "$HOST" -f "$HOME/.ssh/known_hosts" >/dev/null 2>&1; then
+    echo 'Verify the device host key using SSH before setup. See README.md.' >&2; exit 1
+  fi
+  if [ ! -e "$KEY" ] && [ ! -L "$KEY" ] && [ ! -e "$KEY.pub" ] && [ ! -L "$KEY.pub" ]; then
+    ssh-keygen -q -t ed25519 -N '' -C pinea-qi-local -f "$KEY"
+  fi
+  [ -f "$KEY" ] && [ -f "$KEY.pub" ] || { echo 'Incomplete key pair. No files overwritten.'; exit 1; }
+  public=$(ssh-keygen -y -f "$KEY" | awk '{print $1" "$2}')
+  [ "$public" = "$(awk 'NR==1 {print $1" "$2}' "$KEY.pub")" ] && [[ "$public" == ssh-ed25519\ * ]] || { echo 'Key mismatch'; exit 1; }
+  if ! remote true 2>/dev/null; then
+    echo 'Enter the verified PineaCAM password only at the SSH prompt. One attempt.'
+    printf '%s pinea-qi-local\n' "$public" | ssh "${OPTS[@]}" -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password,keyboard-interactive "$DEST" 'set -eu
+      umask 077
+      test "$(id -u)" = 0
+      read -r type key label
+      test "$type" = ssh-ed25519
+      mkdir -p "$HOME/.ssh"
+      f=$HOME/.ssh/authorized_keys
+      test ! -L "$f"
+      touch "$f"
+      if ! grep -Fq " $key" "$f"; then printf "\n%s %s %s\n" "$type" "$key" "$label" >>"$f";fi'
+  fi
+  remote 'echo "Noninteractive login OK"; uname -sm; command -v python3; python3 -V; df -h "$HOME"'
+  deploy
+  control status
+}
+control() { remote "cd $REMOTE && python3 device.py $1"; }
+deploy() {
+  COPYFILE_DISABLE=1 tar -cf - device.py flow.py | remote "set -eu; umask 077; if [ ! -e $REMOTE ];then mkdir $REMOTE;touch $REMOTE/.qi-project;fi;test ! -L $REMOTE;cd $REMOTE;test -f .qi-project; test ! -f restore.unit; ! systemctl is-active --quiet pinea-qi-preview.service || exit 1; tar -xf -; python3 -m py_compile device.py flow.py"
+}
+logs() { remote "cd $REMOTE && tail -n 55 session.log"; }
+preview() {
+  result=0
+  control start || result=$?
+  logs || true
+  control status || true
+  return "$result"
+}
+case "${1:-help}" in
+  setup) setup ;;
+  connect) ssh -t "${OPTS[@]}" -o BatchMode=yes -i "$KEY" "$DEST" ;;
+  status) control status ;;
+  deploy) deploy ;;
+  preview) deploy; preview ;;
+  logs) logs ;;
+  stop) control stop; control status ;;
+  demo) setup; preview ;;
+  *) echo 'bash qi {setup|connect|status|deploy|preview|logs|stop|demo}';;
+esac
